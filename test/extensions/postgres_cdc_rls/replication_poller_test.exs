@@ -168,6 +168,44 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :stop], _, %{tenant: ^tenant_id}}, 2000
     end
 
+    test "a successful prepare does not reset the failure streak while the slot is in use", %{args: args} do
+      tenant_id = args["id"]
+      parent = self()
+
+      slot_in_use_error =
+        {:error,
+         %Postgrex.Error{
+           postgres: %{
+             code: :object_in_use,
+             message: "replication slot is active for PID 12345"
+           }
+         }}
+
+      stub(Replications, :prepare_replication, fn _, _ -> {:ok, %Postgrex.Result{}} end)
+      stub(Replications, :get_pg_stat_activity_diff, fn _conn, _pid -> {:ok, 42} end)
+      stub(Replications, :list_changes, fn _, _ -> slot_in_use_error end)
+
+      stub(Replications, :terminate_backend, fn _conn, _slot ->
+        send(parent, :backend_terminated)
+        {:ok, :terminated}
+      end)
+
+      pid = start_supervised!({Poller, args}, restart: :temporary)
+      ref = Process.monitor(pid)
+
+      # Send each :retry right away instead of waiting for the backoff
+      for _ <- 1..6 do
+        assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :exception], %{},
+                        %{tenant: ^tenant_id, reason: :object_in_use}},
+                       1000
+
+        send(pid, :retry)
+      end
+
+      assert_receive :backend_terminated, 1000
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :max_retries_reached}}, 1000
+    end
+
     test "gives up and stops after max retries", %{args: args} do
       tenant_id = args["id"]
       error = {:error, %Postgrex.Error{message: "boom"}}
@@ -523,6 +561,30 @@ defmodule Extensions.PostgresCdcRls.ReplicationPollerTest do
       # retry_ref is cancelled/cleared and retry_count reset; no :retry fires.
       assert %{retry_ref: nil, retry_count: 0} = :sys.get_state(pid)
       refute_receive {:telemetry, [:realtime, :replication, :poller, :query, :stop], _, %{tenant: ^tenant_id}}, 200
+    end
+
+    test "drops replication slot when a retry finds that tables vanished", %{args: args} do
+      tenant_id = args["id"]
+      parent = self()
+
+      stub(Replications, :list_changes, fn _, _ -> {:error, %Postgrex.Error{message: "boom"}} end)
+
+      stub(Replications, :drop_replication_slot, fn _conn, _slot ->
+        send(parent, :slot_dropped)
+        {:ok, :dropped}
+      end)
+
+      pid = start_link_supervised!({Poller, args})
+
+      # The slot exists and the failed poll schedules a :retry.
+      assert_receive {:telemetry, [:realtime, :replication, :poller, :query, :exception], _, %{tenant: ^tenant_id}}, 500
+
+      stub(Subscriptions, :fetch_publication_tables, fn _, _ -> {:ok, %{}} end)
+      send(pid, :retry)
+
+      assert_receive :slot_dropped, 1000
+      assert %{oids: oids, retry_ref: nil, retry_count: 0} = :sys.get_state(pid)
+      assert oids == %{}
     end
 
     test "resumes polling when tables appear via :check_oids", %{args: args} do

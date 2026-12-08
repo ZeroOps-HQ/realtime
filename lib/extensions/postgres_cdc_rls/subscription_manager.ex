@@ -21,6 +21,9 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
   @check_oids_interval 60_000
   @check_no_users_interval 60_000
   @check_active_pids_interval 120_000
+  @check_missing_interval 1_000
+  # Longer than the 15s subscribe RPC timeout
+  @check_missing_window 30_000
   @stop_after 60_000 * 10
   @statement_timeout :timer.seconds(10)
   @subs_pool_statement_timeout :timer.seconds(5)
@@ -42,6 +45,8 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
       oids: %{},
       check_oid_ref: nil,
       check_active_pids_ref: nil,
+      check_missing_ref: nil,
+      check_missing_until: nil,
       check_region_interval: nil
     ]
 
@@ -55,6 +60,8 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
             oids: map(),
             check_oid_ref: reference() | nil,
             check_active_pids_ref: reference() | nil,
+            check_missing_ref: reference() | nil,
+            check_missing_until: non_neg_integer() | nil,
             delete_queue: %{
               ref: reference(),
               queue: :queue.queue()
@@ -162,7 +169,13 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
 
     :ets.insert(state.subscribers_nodes_table, {UUID.string_to_binary!(id), node(pid)})
 
-    {:noreply, %{state | no_users_ts: nil}}
+    {:noreply, check_missing(%{state | no_users_ts: nil})}
+  end
+
+  def handle_info(:check_missing, state) do
+    resubscribe_missing(state)
+
+    {:noreply, %{state | check_missing_ref: nil}}
   end
 
   def handle_info(
@@ -171,10 +184,10 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
       ) do
     Helpers.cancel_timer(ref)
 
-    oids =
+    state =
       case Subscriptions.fetch_publication_tables(conn, publication) do
         {:ok, ^old_oids} ->
-          old_oids
+          state
 
         {:ok, new_oids} ->
           Logger.warning("Found new oids #{inspect(new_oids, pretty: true)}")
@@ -190,16 +203,16 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
           :ets.delete_all_objects(state.subscribers_pids_table)
           :ets.delete_all_objects(state.subscribers_nodes_table)
 
-          new_oids
+          %{state | oids: new_oids, check_missing_until: now() + @check_missing_window}
 
         {:error, reason} ->
           # A fetch error must not be mistaken for a publication change: keep the
           # current oids and subscribers untouched, just reschedule the next check.
           log_error("CheckOidsError", reason)
-          old_oids
+          state
       end
 
-    {:noreply, %{state | oids: oids, check_oid_ref: check_oids()}}
+    {:noreply, %{state | check_oid_ref: check_oids()}}
   end
 
   def handle_info(
@@ -334,6 +347,8 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
         %{ref: check_delete_queue(1_000), queue: q}
       end
 
+    resubscribe_missing(state)
+
     {:noreply, %{state | check_active_pids_ref: check_active_pids(), delete_queue: new_delete_queue}}
   end
 
@@ -369,6 +384,25 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
       :ets.delete_object(subscribers_pids_table, {pid, id, old_ref, node})
       :ets.insert(subscribers_pids_table, {pid, id, new_ref, node})
     end)
+  end
+
+  # During a node split, a manager started on the other side deletes the rows of our subscribers
+  defp resubscribe_missing(%State{conn: conn, subscribers_pids_table: subscribers_pids_table}) do
+    subscribers =
+      for {pid, id, _ref, _node} <- :ets.tab2list(subscribers_pids_table),
+          into: %{},
+          do: {UUID.string_to_binary!(id), pid}
+
+    with true <- subscribers != %{},
+         {:ok, ids} <- Subscriptions.fetch_missing_ids(conn, Map.keys(subscribers)) do
+      ids
+      |> Enum.map(&Map.fetch!(subscribers, &1))
+      |> Enum.uniq()
+      |> Enum.each(&send(&1, :postgres_subscribe))
+    else
+      false -> :ok
+      {:error, reason} -> log_error("CheckMissingSubscriptionsError", reason)
+    end
   end
 
   @spec pop_not_alive_pids([pid()], :ets.tid(), :ets.tid(), Telemetry.tenant_metadata()) :: [Ecto.UUID.t()]
@@ -440,6 +474,17 @@ defmodule Extensions.PostgresCdcRls.SubscriptionManager do
   defp check_oids, do: Process.send_after(self(), :check_oids, @check_oids_interval)
 
   defp check_active_pids, do: Process.send_after(self(), :check_active_pids, @check_active_pids_interval)
+
+  # The publication change wipe also deletes rows whose {:subscribed} was not handled yet
+  defp check_missing(%State{check_missing_ref: nil, check_missing_until: until} = state) when until != nil do
+    if now() < until do
+      %{state | check_missing_ref: Process.send_after(self(), :check_missing, @check_missing_interval)}
+    else
+      %{state | check_missing_until: nil}
+    end
+  end
+
+  defp check_missing(state), do: state
 
   defp now, do: System.system_time(:millisecond)
 
